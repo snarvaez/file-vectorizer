@@ -1,0 +1,8 @@
+numpy
+openai
+pymongo
+pypdf
+spacy>=3.7,<3.8
+tqdm
+# Pin urllib3<2 so it works with the LibreSSL that ships with macOS system Python.
+urllib3<2
