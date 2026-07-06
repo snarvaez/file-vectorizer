@@ -8,6 +8,7 @@ import argparse
 import os
 from pathlib import Path
 
+import httpx
 import numpy as np
 import spacy
 from openai import BadRequestError, OpenAI
@@ -18,6 +19,8 @@ from tqdm import tqdm
 DEFAULTS = {"database": "data", "collection": "files", "model": "voyage-context-4"}
 # Atlas endpoint for Voyage.
 DEFAULT_VOYAGE_URL = "https://ai.mongodb.com/v1/embeddings"
+# Model served by the Voyage contextualized embeddings endpoint (different API).
+CONTEXTUALIZED_MODEL = "voyage-context-4"
 MAX_CHUNK_CHARS = 2000
 EMBED_BATCH_SIZE = 128
 # The API caps each batch at 120000 tokens; keep headroom below that limit.
@@ -96,15 +99,19 @@ def chunk_text(nlp, text, max_chars=MAX_CHUNK_CHARS):
     return chunks
 
 
+def voyage_api_key():
+    """Return the API key used for Voyage/OpenAI-compatible requests."""
+    return os.getenv("VOYAGE_API_KEY") or os.getenv("OPENAI_API_KEY")
+
+
 def build_client(model, voyage_url=DEFAULT_VOYAGE_URL):
     """Create an OpenAI-compatible client for the requested embedding model."""
     if model.startswith("voyage"):
-        api_key = os.getenv("VOYAGE_API_KEY") or os.getenv("OPENAI_API_KEY")
         # The OpenAI client appends "/embeddings", so strip it from the base URL.
         base_url = voyage_url.rstrip("/")
         if base_url.endswith("/embeddings"):
             base_url = base_url[: -len("/embeddings")]
-        return OpenAI(api_key=api_key, base_url=base_url)
+        return OpenAI(api_key=voyage_api_key(), base_url=base_url)
     return OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
 
@@ -141,6 +148,32 @@ def embed_chunks(client, model, chunks):
     embeddings = []
     for batch in batch_chunks(chunks):
         embeddings.extend(embed_batch(client, model, batch))
+    return embeddings
+
+
+def embed_batch_contextualized(api_key, url, model, batch):
+    """Embed one batch via the contextualized endpoint, splitting on token overflow."""
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    payload = {"inputs": [batch], "model": model, "input_type": "document"}
+    response = httpx.post(url, json=payload, headers=headers, timeout=120.0)
+    if (response.status_code == 400 and len(batch) > 1
+            and "token" in response.text.lower()):
+        mid = len(batch) // 2
+        return (embed_batch_contextualized(api_key, url, model, batch[:mid])
+                + embed_batch_contextualized(api_key, url, model, batch[mid:]))
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"Contextualized request failed ({response.status_code}): {response.text}")
+    document = sorted(response.json()["data"][0]["data"],
+                      key=lambda item: item.get("index", 0))
+    return [np.asarray(item["embedding"], dtype=float).tolist() for item in document]
+
+
+def embed_chunks_contextualized(api_key, url, model, chunks):
+    """Embed chunks via the Voyage contextualized embeddings endpoint."""
+    embeddings = []
+    for batch in batch_chunks(chunks):
+        embeddings.extend(embed_batch_contextualized(api_key, url, model, batch))
     return embeddings
 
 
@@ -181,7 +214,9 @@ def iter_files(root):
 def main():
     args = parse_args()
     nlp = build_chunker()
-    client = build_client(args.model, args.voyage_url)
+    contextualized = args.model == CONTEXTUALIZED_MODEL
+    client = None if contextualized else build_client(args.model, args.voyage_url)
+    api_key = voyage_api_key() if contextualized else None
     mongo = MongoClient(args.atlas_uri)
     collection = mongo[args.database][args.collection]
 
@@ -200,7 +235,11 @@ def main():
         chunks = chunk_text(nlp, text)
         if not chunks:
             continue
-        embeddings = embed_chunks(client, args.model, chunks)
+        if contextualized:
+            embeddings = embed_chunks_contextualized(
+                api_key, args.voyage_url, args.model, chunks)
+        else:
+            embeddings = embed_chunks(client, args.model, chunks)
         documents = [
             {
                 "file_path": str(path.relative_to(root)),
