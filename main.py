@@ -8,13 +8,13 @@ import argparse
 import os
 from pathlib import Path
 
-import httpx
 import numpy as np
 import spacy
-from openai import BadRequestError, OpenAI
+import voyageai
 from pymongo import MongoClient
 from pypdf import PdfReader
 from tqdm import tqdm
+from voyageai.error import InvalidRequestError
 
 DEFAULTS = {"database": "data", "collection": "files", "model": "voyage-context-4"}
 # Atlas endpoint for Voyage.
@@ -25,6 +25,9 @@ MAX_CHUNK_CHARS = 2000
 EMBED_BATCH_SIZE = 128
 # The API caps each batch at 120000 tokens; keep headroom below that limit.
 MAX_BATCH_TOKENS = 90000
+# Each contextualized request is one document capped at the model's 32000-token
+# context window; keep headroom below that limit.
+CONTEXTUALIZED_MAX_TOKENS = 28000
 # Conservative characters-per-token estimate used to keep batches under the cap.
 CHARS_PER_TOKEN = 2
 
@@ -76,6 +79,12 @@ def build_chunker():
     return nlp
 
 
+def split_oversized(sentence, max_chars):
+    """Yield sentence pieces no longer than max_chars characters."""
+    for start in range(0, len(sentence), max_chars):
+        yield sentence[start:start + max_chars]
+
+
 def chunk_text(nlp, text, max_chars=MAX_CHUNK_CHARS):
     """Group sentences into chunks no larger than max_chars characters."""
     text = text.strip()
@@ -89,11 +98,12 @@ def chunk_text(nlp, text, max_chars=MAX_CHUNK_CHARS):
         sentence = sent.text.strip()
         if not sentence:
             continue
-        if current and len(current) + len(sentence) + 1 > max_chars:
-            chunks.append(current)
-            current = sentence
-        else:
-            current = f"{current} {sentence}".strip()
+        for piece in split_oversized(sentence, max_chars):
+            if current and len(current) + len(piece) + 1 > max_chars:
+                chunks.append(current)
+                current = piece
+            else:
+                current = f"{current} {piece}".strip()
     if current:
         chunks.append(current)
     return chunks
@@ -104,24 +114,28 @@ def voyage_api_key():
     return os.getenv("VOYAGE_API_KEY") or os.getenv("OPENAI_API_KEY")
 
 
-def build_client(model, voyage_url=DEFAULT_VOYAGE_URL):
-    """Create an OpenAI-compatible client for the requested embedding model."""
-    if model.startswith("voyage"):
-        # The OpenAI client appends "/embeddings", so strip it from the base URL.
-        base_url = voyage_url.rstrip("/")
-        if base_url.endswith("/embeddings"):
-            base_url = base_url[: -len("/embeddings")]
-        return OpenAI(api_key=voyage_api_key(), base_url=base_url)
-    return OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+def build_voyage_base_url(voyage_url):
+    """Reduce a full Voyage endpoint URL to the API base the client expects."""
+    base_url = voyage_url.rstrip("/")
+    for suffix in ("/contextualizedembeddings", "/embeddings"):
+        if base_url.endswith(suffix):
+            return base_url[: -len(suffix)]
+    return base_url
 
 
-def batch_chunks(chunks):
+def build_client(voyage_url=DEFAULT_VOYAGE_URL):
+    """Create a Voyage client pointed at the configured (Atlas) endpoint."""
+    return voyageai.Client(
+        api_key=voyage_api_key(), base_url=build_voyage_base_url(voyage_url))
+
+
+def batch_chunks(chunks, max_tokens=MAX_BATCH_TOKENS):
     """Group chunks into batches bounded by chunk count and estimated tokens."""
     batch, batch_tokens = [], 0
     for chunk in chunks:
         tokens = max(1, len(chunk) // CHARS_PER_TOKEN)
         if batch and (len(batch) >= EMBED_BATCH_SIZE
-                      or batch_tokens + tokens > MAX_BATCH_TOKENS):
+                      or batch_tokens + tokens > max_tokens):
             yield batch
             batch, batch_tokens = [], 0
         batch.append(chunk)
@@ -133,14 +147,14 @@ def batch_chunks(chunks):
 def embed_batch(client, model, batch):
     """Embed a single batch, splitting and retrying if it exceeds the token cap."""
     try:
-        response = client.embeddings.create(model=model, input=batch)
-    except BadRequestError as error:
-        if len(batch) > 1 and "TOO_MANY_TOKENS_IN_BATCH" in str(error):
+        result = client.embed(batch, model=model)
+    except InvalidRequestError as error:
+        if len(batch) > 1 and "token" in str(error).lower():
             mid = len(batch) // 2
             return (embed_batch(client, model, batch[:mid])
                     + embed_batch(client, model, batch[mid:]))
         raise
-    return [np.asarray(item.embedding, dtype=float).tolist() for item in response.data]
+    return [np.asarray(vec, dtype=float).tolist() for vec in result.embeddings]
 
 
 def embed_chunks(client, model, chunks):
@@ -151,29 +165,26 @@ def embed_chunks(client, model, chunks):
     return embeddings
 
 
-def embed_batch_contextualized(api_key, url, model, batch):
+def embed_batch_contextualized(client, model, batch):
     """Embed one batch via the contextualized endpoint, splitting on token overflow."""
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    payload = {"inputs": [batch], "model": model, "input_type": "document"}
-    response = httpx.post(url, json=payload, headers=headers, timeout=120.0)
-    if (response.status_code == 400 and len(batch) > 1
-            and "token" in response.text.lower()):
-        mid = len(batch) // 2
-        return (embed_batch_contextualized(api_key, url, model, batch[:mid])
-                + embed_batch_contextualized(api_key, url, model, batch[mid:]))
-    if response.status_code >= 400:
-        raise RuntimeError(
-            f"Contextualized request failed ({response.status_code}): {response.text}")
-    document = sorted(response.json()["data"][0]["data"],
-                      key=lambda item: item.get("index", 0))
-    return [np.asarray(item["embedding"], dtype=float).tolist() for item in document]
+    try:
+        result = client.contextualized_embed(
+            inputs=[batch], model=model, input_type="document")
+    except InvalidRequestError as error:
+        if len(batch) > 1 and "token" in str(error).lower():
+            mid = len(batch) // 2
+            return (embed_batch_contextualized(client, model, batch[:mid])
+                    + embed_batch_contextualized(client, model, batch[mid:]))
+        raise
+    return [np.asarray(vec, dtype=float).tolist()
+            for vec in result.results[0].embeddings]
 
 
-def embed_chunks_contextualized(api_key, url, model, chunks):
+def embed_chunks_contextualized(client, model, chunks):
     """Embed chunks via the Voyage contextualized embeddings endpoint."""
     embeddings = []
-    for batch in batch_chunks(chunks):
-        embeddings.extend(embed_batch_contextualized(api_key, url, model, batch))
+    for batch in batch_chunks(chunks, CONTEXTUALIZED_MAX_TOKENS):
+        embeddings.extend(embed_batch_contextualized(client, model, batch))
     return embeddings
 
 
@@ -215,8 +226,7 @@ def main():
     args = parse_args()
     nlp = build_chunker()
     contextualized = args.model == CONTEXTUALIZED_MODEL
-    client = None if contextualized else build_client(args.model, args.voyage_url)
-    api_key = voyage_api_key() if contextualized else None
+    client = build_client(args.voyage_url)
     mongo = MongoClient(args.atlas_uri)
     collection = mongo[args.database][args.collection]
 
@@ -236,8 +246,7 @@ def main():
         if not chunks:
             continue
         if contextualized:
-            embeddings = embed_chunks_contextualized(
-                api_key, args.voyage_url, args.model, chunks)
+            embeddings = embed_chunks_contextualized(client, args.model, chunks)
         else:
             embeddings = embed_chunks(client, args.model, chunks)
         documents = [
